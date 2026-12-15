@@ -36,7 +36,8 @@ if (-not (Get-NetTCPConnection -LocalPort 3100 -State Listen -ErrorAction Silent
 }
 
 Write-Host "[4/4] Paperclip -> http://localhost:3100  +  Iron Operative -> http://localhost:3000" -ForegroundColor Cyan
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "`$host.UI.RawUI.WindowTitle='Paperclip'; npx paperclipai run"
+# Paperclip's http adapter refuses localhost endpoints unless allowlisted; this lets it call our heartbeat route.
+Start-Process powershell -ArgumentList "-NoExit", "-Command", "`$host.UI.RawUI.WindowTitle='Paperclip'; `$env:PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST='http://localhost:3000'; npx paperclipai run"
 Start-Process powershell -ArgumentList "-NoExit", "-Command", "`$host.UI.RawUI.WindowTitle='Iron Operative'; cd '$Repo'; npm run dev"
 
 Start-Sleep 15
