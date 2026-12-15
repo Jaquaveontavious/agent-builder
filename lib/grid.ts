@@ -12,7 +12,7 @@ export function runSubAgent(
   task: string,
   context: string | undefined,
   send: GridSend
-): Promise<{ output: string; tokens: number }> {
+): Promise<{ output: string; tokens: number; inputTokens: number; outputTokens: number }> {
   return traceAgent(agent.name, { task, context }, () => subAgentLoop(agent, task, context, send))
 }
 
@@ -21,7 +21,7 @@ async function subAgentLoop(
   task: string,
   context: string | undefined,
   send: GridSend
-): Promise<{ output: string; tokens: number }> {
+): Promise<{ output: string; tokens: number; inputTokens: number; outputTokens: number }> {
   send({ type: 'agent_start', agent_id: agent.id, agent_name: agent.name, task })
 
   const fullInput = context
@@ -30,7 +30,8 @@ async function subAgentLoop(
 
   const messages: MessageParam[] = [{ role: 'user', content: fullInput }]
   const tools = getToolDefinitions(agent.tools)
-  let totalTokens = 0
+  let inputTokens = 0
+  let outputTokens = 0
   let fullOutput = ''
 
   for (let loop = 0; loop < 10; loop++) {
@@ -51,7 +52,8 @@ async function subAgentLoop(
       }
       return stream.finalMessage()
     })
-    totalTokens += final.usage.input_tokens + final.usage.output_tokens
+    inputTokens += final.usage.input_tokens
+    outputTokens += final.usage.output_tokens
     messages.push({ role: 'assistant', content: final.content })
 
     if (final.stop_reason === 'end_turn' || final.stop_reason === 'stop_sequence') break
@@ -71,8 +73,9 @@ async function subAgentLoop(
     }
   }
 
-  send({ type: 'agent_complete', agent_id: agent.id, output: fullOutput, tokens: totalTokens })
-  return { output: fullOutput, tokens: totalTokens }
+  const tokens = inputTokens + outputTokens
+  send({ type: 'agent_complete', agent_id: agent.id, output: fullOutput, tokens })
+  return { output: fullOutput, tokens, inputTokens, outputTokens }
 }
 
 /** Runs the Grid coordinator loop. `progress` is updated as it goes so callers can save partial output on failure. */

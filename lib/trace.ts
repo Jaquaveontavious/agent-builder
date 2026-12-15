@@ -31,6 +31,33 @@ export async function flushTraces(): Promise<void> {
   }
 }
 
+type LangfuseModel = { matchPattern: string; inputPrice: number | null; outputPrice: number | null; isLangfuseManaged: boolean }
+
+/**
+ * Per-token USD prices for `model` from Langfuse's model table, so Paperclip budgets and Langfuse
+ * trace costs use the same numbers. Your own model definitions win over Langfuse-managed ones.
+ */
+export async function modelPrice(model: string): Promise<{ input: number; output: number }> {
+  const base = (process.env.LANGFUSE_BASE_URL || process.env.LANGFUSE_HOST || '').replace(/\/$/, '')
+  const auth = 'Basic ' + Buffer.from(`${process.env.LANGFUSE_PUBLIC_KEY}:${process.env.LANGFUSE_SECRET_KEY}`).toString('base64')
+  const all: LangfuseModel[] = []
+  for (let page = 1; ; page++) {
+    const r = await fetch(`${base}/api/public/models?limit=100&page=${page}`, { headers: { Authorization: auth } })
+    if (!r.ok) throw new Error(`Langfuse models lookup failed: HTTP ${r.status}`)
+    const j = (await r.json()) as { data: LangfuseModel[]; meta?: { totalPages?: number } }
+    all.push(...j.data)
+    if (page >= (j.meta?.totalPages ?? 1)) break
+  }
+  all.sort((a, b) => Number(a.isLangfuseManaged) - Number(b.isLangfuseManaged))
+  for (const m of all) {
+    if (m.inputPrice == null || m.outputPrice == null) continue
+    // Langfuse patterns start with the inline flag (?i), which JS regex doesn't support.
+    const re = new RegExp(m.matchPattern.replace(/^\(\?i\)/, ''), 'i')
+    if (re.test(model)) return { input: m.inputPrice, output: m.outputPrice }
+  }
+  throw new Error(`Langfuse has no price for model "${model}". Add one in Langfuse Settings > Models.`)
+}
+
 export interface TraceTags {
   company: string
   agent: string
