@@ -11,6 +11,9 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.95.0",
+    "@langfuse/otel": "^6.2.0",
+    "@langfuse/tracing": "^6.2.0",
+    "@opentelemetry/sdk-node": "^0.223.2",
     "@supabase/ssr": "^0.6.1",
     "@supabase/supabase-js": "^2.45.0",
     "lucide-react": "^0.460.0",

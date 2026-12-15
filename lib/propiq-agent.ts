@@ -4,6 +4,7 @@
  */
 import { anthropic, MODEL } from './anthropic'
 import { getToolDefinitions, executeTool } from './tools'
+import { flushTraces, traceAgent, traceGeneration, traceRun, traceTool } from './trace'
 import type { ToolName } from './types'
 import type { MessageParam } from '@anthropic-ai/sdk/resources/messages'
 import { createAuthClient, createServiceClient } from './supabase/server'
@@ -51,6 +52,8 @@ export async function runPropIQAgent({
 
   const toolDefs = getToolDefinitions(tools)
   const messages: MessageParam[] = [{ role: 'user', content: userMessage }]
+  // e.g. /api/propiq/underwriter -> 'underwriter'
+  const agentName = new URL(req.url).pathname.split('/').filter(Boolean).pop() ?? 'propiq'
 
   const readable = new ReadableStream({
     async start(controller) {
@@ -60,42 +63,49 @@ export async function runPropIQAgent({
       }
 
       try {
-        for (let loop = 0; loop < 10; loop++) {
-          const stream = anthropic.messages.stream({
-            model: MODEL,
-            system: systemPrompt,
-            messages,
-            tools: toolDefs.length > 0 ? toolDefs : undefined,
-            max_tokens: 4096,
-          })
+        await traceRun(`propiq-${agentName}`, { company: 'iron-operative', agent: agentName }, userMessage, () =>
+          traceAgent(agentName, userMessage, async () => {
+            for (let loop = 0; loop < 10; loop++) {
+              const params = {
+                model: MODEL,
+                system: systemPrompt,
+                messages,
+                tools: toolDefs.length > 0 ? toolDefs : undefined,
+                max_tokens: 4096,
+              }
+              const final = await traceGeneration(params, async () => {
+                const stream = anthropic.messages.stream(params)
+                for await (const event of stream) {
+                  if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
+                    send({ type: 'text', content: event.delta.text })
+                  }
+                }
+                return stream.finalMessage()
+              })
+              messages.push({ role: 'assistant', content: final.content })
 
-          for await (const event of stream) {
-            if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
-              send({ type: 'text', content: event.delta.text })
+              if (final.stop_reason === 'end_turn' || final.stop_reason === 'stop_sequence') break
+
+              if (final.stop_reason === 'tool_use') {
+                const toolResults: MessageParam['content'] = []
+                for (const block of final.content) {
+                  if (block.type !== 'tool_use') continue
+                  const input = block.input as Record<string, unknown>
+                  const result = await traceTool(block.name, input, () => executeTool(block.name, input))
+                  toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: result })
+                }
+                messages.push({ role: 'user', content: toolResults })
+              } else {
+                break
+              }
             }
-          }
-
-          const final = await stream.finalMessage()
-          messages.push({ role: 'assistant', content: final.content })
-
-          if (final.stop_reason === 'end_turn' || final.stop_reason === 'stop_sequence') break
-
-          if (final.stop_reason === 'tool_use') {
-            const toolResults: MessageParam['content'] = []
-            for (const block of final.content) {
-              if (block.type !== 'tool_use') continue
-              const result = await executeTool(block.name, block.input as Record<string, unknown>)
-              toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: result })
-            }
-            messages.push({ role: 'user', content: toolResults })
-          } else {
-            break
-          }
-        }
+          }),
+        )
         send({ type: 'done' })
       } catch (err) {
         send({ type: 'error', message: err instanceof Error ? err.message : 'Unknown error' })
       } finally {
+        await flushTraces()
         controller.close()
       }
     },

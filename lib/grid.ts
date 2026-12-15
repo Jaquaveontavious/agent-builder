@@ -1,12 +1,22 @@
 import { anthropic, MODEL } from './anthropic'
 import { getToolDefinitions, executeTool } from './tools'
+import { traceAgent, traceGeneration, traceTool } from './trace'
 import type { Agent, GridMember, GridSSEEvent } from './types'
 import type { Tool } from '@anthropic-ai/sdk/resources/messages'
 import type { MessageParam } from '@anthropic-ai/sdk/resources/messages'
 
 export type GridSend = (event: GridSSEEvent) => void
 
-export async function runSubAgent(
+export function runSubAgent(
+  agent: Agent,
+  task: string,
+  context: string | undefined,
+  send: GridSend
+): Promise<{ output: string; tokens: number }> {
+  return traceAgent(agent.name, { task, context }, () => subAgentLoop(agent, task, context, send))
+}
+
+async function subAgentLoop(
   agent: Agent,
   task: string,
   context: string | undefined,
@@ -24,22 +34,23 @@ export async function runSubAgent(
   let fullOutput = ''
 
   for (let loop = 0; loop < 10; loop++) {
-    const stream = anthropic.messages.stream({
+    const params = {
       model: agent.model ?? MODEL,
       system: agent.system_prompt,
       messages,
       tools: tools.length > 0 ? tools : undefined,
       max_tokens: 4096,
-    })
-
-    for await (const event of stream) {
-      if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
-        send({ type: 'agent_text', agent_id: agent.id, content: event.delta.text })
-        fullOutput += event.delta.text
-      }
     }
-
-    const final = await stream.finalMessage()
+    const final = await traceGeneration(params, async () => {
+      const stream = anthropic.messages.stream(params)
+      for await (const event of stream) {
+        if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
+          send({ type: 'agent_text', agent_id: agent.id, content: event.delta.text })
+          fullOutput += event.delta.text
+        }
+      }
+      return stream.finalMessage()
+    })
     totalTokens += final.usage.input_tokens + final.usage.output_tokens
     messages.push({ role: 'assistant', content: final.content })
 
@@ -50,7 +61,8 @@ export async function runSubAgent(
       for (const block of final.content) {
         if (block.type !== 'tool_use') continue
         send({ type: 'agent_tool_call', agent_id: agent.id, tool: block.name })
-        const result = await executeTool(block.name, block.input as Record<string, unknown>)
+        const input = block.input as Record<string, unknown>
+        const result = await traceTool(block.name, input, () => executeTool(block.name, input))
         toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: result })
       }
       messages.push({ role: 'user', content: toolResults })
@@ -64,43 +76,48 @@ export async function runSubAgent(
 }
 
 /** Runs the Grid coordinator loop. `progress` is updated as it goes so callers can save partial output on failure. */
-export async function runCoordinator({
-  agents,
-  roleMap,
-  input,
-  send,
-  progress = { output: '', tokens: 0 },
-}: {
+export function runCoordinator(args: {
   agents: Agent[]
   roleMap: Record<string, string>
   input: string
   send: GridSend
   progress?: { output: string; tokens: number }
 }): Promise<{ output: string; tokens: number }> {
+  return traceAgent('Grid Coordinator', { input: args.input }, () => coordinatorLoop(args))
+}
+
+async function coordinatorLoop({
+  agents,
+  roleMap,
+  input,
+  send,
+  progress = { output: '', tokens: 0 },
+}: Parameters<typeof runCoordinator>[0]): Promise<{ output: string; tokens: number }> {
   const coordinatorTools = buildCoordinatorTools(agents)
   const coordinatorPrompt = buildCoordinatorPrompt(agents, roleMap)
   const messages: MessageParam[] = [{ role: 'user', content: input }]
 
   for (let loop = 0; loop < 10; loop++) {
-    const stream = anthropic.messages.stream({
+    const params = {
       model: MODEL,
       system: coordinatorPrompt,
       messages,
       tools: coordinatorTools,
       max_tokens: 4096,
-    })
-
-    for await (const event of stream) {
-      if (
-        event.type === 'content_block_delta' &&
-        event.delta.type === 'text_delta'
-      ) {
-        send({ type: 'coordinator_text', content: event.delta.text })
-        progress.output += event.delta.text
-      }
     }
-
-    const final = await stream.finalMessage()
+    const final = await traceGeneration(params, async () => {
+      const stream = anthropic.messages.stream(params)
+      for await (const event of stream) {
+        if (
+          event.type === 'content_block_delta' &&
+          event.delta.type === 'text_delta'
+        ) {
+          send({ type: 'coordinator_text', content: event.delta.text })
+          progress.output += event.delta.text
+        }
+      }
+      return stream.finalMessage()
+    })
     progress.tokens += final.usage.input_tokens + final.usage.output_tokens
     messages.push({ role: 'assistant', content: final.content })
 
