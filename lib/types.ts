@@ -15,6 +15,8 @@ export interface Agent {
   status: 'active' | 'paused'
   suggested_use_cases: string[]
   created_at: string
+  /** Not a DB column; set by callers such as the Paperclip heartbeat from brain frontmatter. */
+  model?: string
 }
 
 export interface Run {

@@ -25,7 +25,7 @@ export async function runSubAgent(
 
   for (let loop = 0; loop < 10; loop++) {
     const stream = anthropic.messages.stream({
-      model: MODEL,
+      model: agent.model ?? MODEL,
       system: agent.system_prompt,
       messages,
       tools: tools.length > 0 ? tools : undefined,

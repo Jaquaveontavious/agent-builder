@@ -4,7 +4,8 @@ export const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 })
 
-export const MODEL = 'claude-sonnet-4-6'
+// Default for every call; a brain can override it with `model:` in its frontmatter.
+export const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5'
 
 export const AGENT_FACTORY_META_PROMPT = `You are an AI agent configuration generator. Given a user's description of what they want an agent to do, output a JSON agent configuration.
 
