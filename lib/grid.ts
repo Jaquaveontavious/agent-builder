@@ -63,6 +63,110 @@ export async function runSubAgent(
   return { output: fullOutput, tokens: totalTokens }
 }
 
+/** Runs the Grid coordinator loop. `progress` is updated as it goes so callers can save partial output on failure. */
+export async function runCoordinator({
+  agents,
+  roleMap,
+  input,
+  send,
+  progress = { output: '', tokens: 0 },
+}: {
+  agents: Agent[]
+  roleMap: Record<string, string>
+  input: string
+  send: GridSend
+  progress?: { output: string; tokens: number }
+}): Promise<{ output: string; tokens: number }> {
+  const coordinatorTools = buildCoordinatorTools(agents)
+  const coordinatorPrompt = buildCoordinatorPrompt(agents, roleMap)
+  const messages: MessageParam[] = [{ role: 'user', content: input }]
+
+  for (let loop = 0; loop < 10; loop++) {
+    const stream = anthropic.messages.stream({
+      model: MODEL,
+      system: coordinatorPrompt,
+      messages,
+      tools: coordinatorTools,
+      max_tokens: 4096,
+    })
+
+    for await (const event of stream) {
+      if (
+        event.type === 'content_block_delta' &&
+        event.delta.type === 'text_delta'
+      ) {
+        send({ type: 'coordinator_text', content: event.delta.text })
+        progress.output += event.delta.text
+      }
+    }
+
+    const final = await stream.finalMessage()
+    progress.tokens += final.usage.input_tokens + final.usage.output_tokens
+    messages.push({ role: 'assistant', content: final.content })
+
+    if (final.stop_reason === 'end_turn' || final.stop_reason === 'stop_sequence') break
+
+    if (final.stop_reason === 'tool_use') {
+      const toolResults: MessageParam['content'] = []
+
+      for (const block of final.content) {
+        if (block.type !== 'tool_use') continue
+        const toolInput = block.input as Record<string, unknown>
+
+        if (block.name === 'invoke_agent') {
+          const { agent_id, task, context } = toolInput as {
+            agent_id: string
+            task: string
+            context?: string
+          }
+          const agent = agents.find((a) => a.id === agent_id)
+          if (!agent) {
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: block.id,
+              content: `Error: Agent ${agent_id} not found in this grid.`,
+            })
+            continue
+          }
+          const { output, tokens } = await runSubAgent(agent, task, context, send)
+          progress.tokens += tokens
+          toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: output })
+        } else if (block.name === 'invoke_agents_parallel') {
+          const { invocations } = toolInput as {
+            invocations: Array<{ agent_id: string; task: string; context?: string }>
+          }
+
+          const results = await Promise.all(
+            invocations.map(async ({ agent_id, task, context }) => {
+              const agent = agents.find((a) => a.id === agent_id)
+              if (!agent) {
+                return {
+                  agent_name: agent_id,
+                  output: `Error: Agent ${agent_id} not found.`,
+                }
+              }
+              const { output, tokens } = await runSubAgent(agent, task, context, send)
+              progress.tokens += tokens
+              return { agent_name: agent.name, output }
+            })
+          )
+
+          const combined = results
+            .map((r) => `[${r.agent_name}]\n${r.output}`)
+            .join('\n\n---\n\n')
+          toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: combined })
+        }
+      }
+
+      messages.push({ role: 'user', content: toolResults })
+    } else {
+      break
+    }
+  }
+
+  return progress
+}
+
 export function buildCoordinatorTools(memberAgents: Agent[]): Tool[] {
   const agentIds = memberAgents.map((a) => a.id)
 
