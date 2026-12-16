@@ -1,8 +1,5 @@
-// Next.js calls register() once per server start.
+// Next.js calls register() once per server start. The NEXT_RUNTIME check must wrap the import
+// so the bundler drops the Node-only module from the edge build.
 export async function register() {
-  if (process.env.NEXT_RUNTIME !== 'nodejs') return
-  const { tracingEnabled, getSpanProcessor } = await import('./lib/trace')
-  if (!tracingEnabled) return
-  const { NodeSDK } = await import('@opentelemetry/sdk-node')
-  new NodeSDK({ spanProcessors: [getSpanProcessor()] }).start()
+  if (process.env.NEXT_RUNTIME === 'nodejs') await import('./instrumentation-node')
 }
