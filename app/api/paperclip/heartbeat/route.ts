@@ -53,7 +53,7 @@ export async function POST(req: Request) {
     })
 
   const meRes = await pc('/agents/me')
-  if (!meRes.ok) return fail(500, `Paperclip /agents/me -> HTTP ${meRes.status}`)
+  if (!meRes.ok) return fail(500, `Paperclip /agents/me -> HTTP ${meRes.status}: ${(await meRes.text()).slice(0, 200)}`)
   const me = (await meRes.json()) as { id: string; companyId: string }
   if (me.id !== agentId) return fail(403, `${keyVar} belongs to a different agent`)
 
@@ -97,7 +97,8 @@ export async function POST(req: Request) {
     const costRes = await pc(`/companies/${me.companyId}/cost-events`, {
       method: 'POST',
       body: JSON.stringify({
-        idempotencyKey: `heartbeat:${runId}`,
+        // Paperclip reserves the 'heartbeat:' key namespace for its own run receipts.
+        idempotencyKey: `iron-operative:heartbeat:${runId}`,
         agentId,
         heartbeatRunId: GUID.test(runId) ? runId : null,
         issueId: context.taskId && GUID.test(context.taskId) ? context.taskId : null,
@@ -112,7 +113,7 @@ export async function POST(req: Request) {
       }),
     })
     // Fail the run so a missed budget charge is visible in Paperclip rather than silent.
-    if (!costRes.ok) return fail(502, `Paperclip cost-events -> HTTP ${costRes.status}`)
+    if (!costRes.ok) return fail(502, `Paperclip cost-events -> HTTP ${costRes.status}: ${(await costRes.text()).slice(0, 200)}`)
 
     return Response.json({ ok: true, model, inputTokens: result.inputTokens, outputTokens: result.outputTokens, costCents: cents })
   } catch (err) {
