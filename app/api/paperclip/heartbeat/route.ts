@@ -3,6 +3,7 @@
  * failed otherwise, and has no callback, so the brain runs synchronously inside the request.
  * Phase 0: one brain per call, no tools (text in, text out). Cost is reported to Paperclip budgets.
  */
+import { after } from 'next/server'
 import { MODEL } from '@/lib/anthropic'
 import { loadBrain } from '@/lib/brains'
 import { runSubAgent } from '@/lib/grid'
@@ -13,6 +14,7 @@ import {
   costCents,
   isAuthorized,
   parsePayload,
+  reportCostOrPause,
 } from '@/lib/heartbeat'
 import { flushTraces, modelPrice, traceRun } from '@/lib/trace'
 import type { Agent } from '@/lib/types'
@@ -94,7 +96,7 @@ export async function POST(req: Request) {
     )
 
     const cents = costCents(result.inputTokens, result.outputTokens, await modelPrice(model))
-    const costRes = await pc(`/companies/${me.companyId}/cost-events`, {
+    const postCost = () => pc(`/companies/${me.companyId}/cost-events`, {
       method: 'POST',
       body: JSON.stringify({
         // Paperclip reserves the 'heartbeat:' key namespace for its own run receipts.
@@ -112,8 +114,12 @@ export async function POST(req: Request) {
         occurredAt: new Date().toISOString(),
       }),
     })
-    // Fail the run so a missed budget charge is visible in Paperclip rather than silent.
-    if (!costRes.ok) return fail(502, `Paperclip cost-events -> HTTP ${costRes.status}: ${(await costRes.text()).slice(0, 200)}`)
+    // Pausing needs a board actor; an agent key can't. shortcut: unauthenticated localhost calls are the
+    // board only in Paperclip's local_trusted mode, so send a board key here before any non-local deploy.
+    const pauseAgent = () => fetch(`${PAPERCLIP_API}/agents/${agentId}/pause`, { method: 'POST' })
+    // A missed budget charge fails the run (visible in Paperclip) and pauses the agent so it can't repeat.
+    const costError = await reportCostOrPause(postCost, pauseAgent, after)
+    if (costError) return fail(500, costError)
 
     return Response.json({ ok: true, model, inputTokens: result.inputTokens, outputTokens: result.outputTokens, costCents: cents })
   } catch (err) {

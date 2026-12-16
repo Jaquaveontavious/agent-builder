@@ -53,6 +53,27 @@ ${json}
 </paperclip_data>`
 }
 
+/**
+ * Posts the run's cost event. On failure returns the error and defers a pause of the agent,
+ * so a run whose spend Paperclip never counted can't repeat on the next heartbeat.
+ * `defer` runs the pause after the response is sent (pausing cancels the agent's active runs).
+ */
+export async function reportCostOrPause(
+  postCost: () => Promise<Response>,
+  pauseAgent: () => Promise<Response>,
+  defer: (fn: () => Promise<void>) => void,
+): Promise<string | null> {
+  const res = await postCost()
+  if (res.ok) return null
+  const error = `Paperclip cost-events -> HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`
+  defer(async () => {
+    const p = await pauseAgent().catch((e: unknown) => e)
+    if (p instanceof Response && p.ok) console.error(`Heartbeat cost not recorded (${error}); agent paused.`)
+    else console.error(`Heartbeat cost not recorded (${error}) AND pausing the agent failed; pause it in Paperclip now.`, p instanceof Response ? `HTTP ${p.status}` : p)
+  })
+  return error
+}
+
 /** USD cents, rounded to 6 decimals, from token counts and per-token USD prices. */
 export function costCents(inputTokens: number, outputTokens: number, price: { input: number; output: number }): number {
   return Number(((inputTokens * price.input + outputTokens * price.output) * 100).toFixed(6))

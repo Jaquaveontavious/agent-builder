@@ -1,6 +1,41 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { agentKeyVar, buildHeartbeatTask, costCents, isAuthorized, parsePayload } from '../lib/heartbeat.ts'
+import { agentKeyVar, buildHeartbeatTask, costCents, isAuthorized, parsePayload, reportCostOrPause } from '../lib/heartbeat.ts'
+
+test('cost report failure returns the error and pauses the agent after responding', async () => {
+  const deferred: Array<() => Promise<void>> = []
+  let pauses = 0
+  const err = await reportCostOrPause(
+    async () => new Response('{"error":"stubbed failure"}', { status: 422 }),
+    async () => { pauses++; return new Response('{}', { status: 200 }) },
+    (fn) => deferred.push(fn),
+  )
+  assert.match(err ?? '', /HTTP 422: .*stubbed failure/)
+  assert.equal(pauses, 0, 'pause waits until after the response')
+  for (const fn of deferred) await fn()
+  assert.equal(pauses, 1)
+})
+
+test('cost report success does not pause', async () => {
+  let pauses = 0
+  const err = await reportCostOrPause(
+    async () => new Response('{}', { status: 201 }),
+    async () => { pauses++; return new Response('{}') },
+    (fn) => void fn(),
+  )
+  assert.equal(err, null)
+  assert.equal(pauses, 0)
+})
+
+test('a failing pause does not throw out of the deferred task', async () => {
+  const deferred: Array<() => Promise<void>> = []
+  await reportCostOrPause(
+    async () => new Response('x', { status: 500 }),
+    async () => { throw new Error('paperclip down') },
+    (fn) => deferred.push(fn),
+  )
+  await assert.doesNotReject(deferred[0]())
+})
 
 test('auth: exact bearer only, fails closed with no secret', () => {
   assert.equal(isAuthorized('Bearer s3cret', 's3cret'), true)
