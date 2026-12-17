@@ -54,25 +54,28 @@ ${json}
 </paperclip_data>`
 }
 
+/** Outcome of inserting the run's claim row: Postgres unique violation (23505) means this run id was already taken. */
+export function claimOutcome(error: { code?: string; message: string } | null): 'claimed' | 'duplicate' | { error: string } {
+  if (!error) return 'claimed'
+  return error.code === '23505' ? 'duplicate' : { error: error.message }
+}
+
 /**
- * Posts the run's cost event. On failure returns the error and defers a pause of the agent,
- * so a run whose spend Paperclip never counted can't repeat on the next heartbeat.
- * `defer` runs the pause after the response is sent (pausing cancels the agent's active runs).
+ * Runs a heartbeat's background work, after Paperclip already got its 202 and counts the run as done.
+ * A failure there would be invisible (and a cost could go uncounted), so it pauses the agent instead:
+ * that shows in Paperclip and stops further runs until Jake looks. Returns the error; never throws.
  */
-export async function reportCostOrPause(
-  postCost: () => Promise<Response>,
-  pauseAgent: () => Promise<Response>,
-  defer: (fn: () => Promise<void>) => void,
-): Promise<string | null> {
-  const res = await postCost()
-  if (res.ok) return null
-  const error = `Paperclip cost-events -> HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`
-  defer(async () => {
+export async function runOrPause(work: () => Promise<void>, pauseAgent: () => Promise<Response>): Promise<string | null> {
+  try {
+    await work()
+    return null
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err)
     const p = await pauseAgent().catch((e: unknown) => e)
-    if (p instanceof Response && p.ok) console.error(`Heartbeat cost not recorded (${error}); agent paused.`)
-    else console.error(`Heartbeat cost not recorded (${error}) AND pausing the agent failed; pause it in Paperclip now.`, p instanceof Response ? `HTTP ${p.status}` : p)
-  })
-  return error
+    if (p instanceof Response && p.ok) console.error(`Heartbeat failed (${error}); agent paused.`)
+    else console.error(`Heartbeat failed (${error}) AND pausing the agent failed; pause it in Paperclip now.`, p instanceof Response ? `HTTP ${p.status}` : p)
+    return error
+  }
 }
 
 /** USD cents, rounded to 6 decimals, from token counts and per-token USD prices. */
