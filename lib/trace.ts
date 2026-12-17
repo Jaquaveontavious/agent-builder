@@ -37,7 +37,12 @@ type LangfuseModel = { matchPattern: string; inputPrice: number | null; outputPr
  * Per-token USD prices for `model` from Langfuse's model table, so Paperclip budgets and Langfuse
  * trace costs use the same numbers. Your own model definitions win over Langfuse-managed ones.
  */
+// shortcut: cached for the server's life, so a price edited in Langfuse needs a restart; fine while prices are static.
+const priceCache = new Map<string, { input: number; output: number }>()
+
 export async function modelPrice(model: string): Promise<{ input: number; output: number }> {
+  const cached = priceCache.get(model)
+  if (cached) return cached
   const base = (process.env.LANGFUSE_BASE_URL || process.env.LANGFUSE_HOST || '').replace(/\/$/, '')
   const auth = 'Basic ' + Buffer.from(`${process.env.LANGFUSE_PUBLIC_KEY}:${process.env.LANGFUSE_SECRET_KEY}`).toString('base64')
   const all: LangfuseModel[] = []
@@ -53,7 +58,11 @@ export async function modelPrice(model: string): Promise<{ input: number; output
     if (m.inputPrice == null || m.outputPrice == null) continue
     // Langfuse patterns start with the inline flag (?i), which JS regex doesn't support.
     const re = new RegExp(m.matchPattern.replace(/^\(\?i\)/, ''), 'i')
-    if (re.test(model)) return { input: m.inputPrice, output: m.outputPrice }
+    if (re.test(model)) {
+      const price = { input: m.inputPrice, output: m.outputPrice }
+      priceCache.set(model, price)
+      return price
+    }
   }
   throw new Error(`Langfuse has no price for model "${model}". Add one in Langfuse Settings > Models.`)
 }
