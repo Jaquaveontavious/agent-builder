@@ -12,3 +12,6 @@ create table if not exists paperclip_heartbeat_runs (
 );
 
 alter table paperclip_heartbeat_runs enable row level security;
+
+-- New Supabase projects don't grant tables to the API roles automatically.
+grant select, insert, update on paperclip_heartbeat_runs to service_role;

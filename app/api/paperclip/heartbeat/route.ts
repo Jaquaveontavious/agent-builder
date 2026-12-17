@@ -141,6 +141,36 @@ export async function POST(req: Request) {
   // board only in Paperclip's local_trusted mode, so send a board key here before any non-local deploy.
   const pauseAgent = () => fetch(`${PAPERCLIP_API}/agents/${agentId}/pause`, { method: 'POST' })
 
+  // Paperclip writes its own receipt for every run too. The http adapter hands it no usage, so it lands
+  // as unpriced, and with the budget's unpriced-usage policy on "block" that stops the agent. Our cost
+  // event is the run's real spend, so mark the receipt priced at $0, pointing at ours. Board-only, same
+  // local_trusted shortcut as pauseAgent.
+  const priceRunReceipt = async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 2000))
+      const q = await fetch(`${PAPERCLIP_API}/companies/${me.companyId}/costs/data-quality`)
+      if (!q.ok) throw new Error(`Paperclip data-quality -> HTTP ${q.status}`)
+      const { events } = (await q.json()) as { events: Array<{ id: string; runId: string | null }> }
+      const receipt = events.find((e) => e.runId === runId)
+      if (!receipt) continue
+      const a = await fetch(`${PAPERCLIP_API}/companies/${me.companyId}/accounting/events/${receipt.id}/adjustments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idempotencyKey: `iron-operative:price-receipt:${runId}`,
+          expectedCents: '0',
+          correctedCents: '0',
+          reason: `Paperclip run receipt for an http-adapter run carries no usage. The run spend is recorded in cost event iron-operative:heartbeat:${runId}.`,
+          pricing: { source: 'operator', evidence: `priced by iron-operative:heartbeat:${runId}` },
+        }),
+      })
+      if (!a.ok) throw new Error(`Paperclip receipt adjustment -> HTTP ${a.status}: ${(await a.text()).slice(0, 200)}`)
+      return
+    }
+    // Not fatal: if an unpriced receipt shows up later, the budget's block policy stops the agent visibly.
+    console.warn(`No unpriced Paperclip receipt found for run ${runId}; nothing to price.`)
+  }
+
   after(async () => {
     const error = await runOrPause(async () => {
       const result = await traceRun('heartbeat', { company, agent: role, run_id: runId }, { wakeReason: context.wakeReason, taskId: context.taskId }, () =>
@@ -174,6 +204,7 @@ export async function POST(req: Request) {
         }, false)
         if (!r.ok) throw new Error(`Paperclip comment -> HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`)
       }
+      await priceRunReceipt()
     }, pauseAgent)
     await settle(error ? 'failed' : 'done', error)
     await flushTraces()
