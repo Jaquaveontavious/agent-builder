@@ -2,14 +2,12 @@ import { timingSafeEqual } from 'node:crypto'
 
 // Pure helpers for app/api/paperclip/heartbeat. No '@/' imports so `node --test` can load this file.
 
-/** Body Paperclip's http adapter POSTs: its fields plus our adapter payloadTemplate ({ company, role }). */
+/** Body scripts/paperclip-heartbeat.mjs POSTs. The wake context is looked up from Paperclip, not taken from here. */
 export interface HeartbeatPayload {
   runId: string
   agentId: string
   company: string
   role: string
-  context: { taskId?: string | null; wakeReason?: string | null; commentId?: string | null }
-  connectionInstructions: { text?: string } | null
 }
 
 /** Constant-time check of `Authorization: Bearer <secret>`. Fails closed when the secret isn't configured. */
@@ -26,11 +24,7 @@ export function parsePayload(body: unknown): HeartbeatPayload | string {
   for (const k of ['runId', 'agentId', 'company', 'role'] as const) {
     if (typeof b[k] !== 'string' || !b[k]) return `Missing ${k}`
   }
-  const ctx = (b.context && typeof b.context === 'object' ? b.context : {}) as HeartbeatPayload['context']
-  const ci = b.connectionInstructions && typeof b.connectionInstructions === 'object'
-    ? (b.connectionInstructions as { text?: string })
-    : null
-  return { runId: b.runId as string, agentId: b.agentId as string, company: b.company as string, role: b.role as string, context: ctx, connectionInstructions: ci }
+  return { runId: b.runId as string, agentId: b.agentId as string, company: b.company as string, role: b.role as string }
 }
 
 /** Env var holding the brain's Paperclip agent API key, e.g. PAPERCLIP_AGENT_KEY_EXOVISUAL_DIRECTOR. */
@@ -54,25 +48,28 @@ ${json}
 </paperclip_data>`
 }
 
+/** Outcome of inserting the run's claim row: Postgres unique violation (23505) means this run id was already taken. */
+export function claimOutcome(error: { code?: string; message: string } | null): 'claimed' | 'duplicate' | { error: string } {
+  if (!error) return 'claimed'
+  return error.code === '23505' ? 'duplicate' : { error: error.message }
+}
+
 /**
- * Posts the run's cost event. On failure returns the error and defers a pause of the agent,
- * so a run whose spend Paperclip never counted can't repeat on the next heartbeat.
- * `defer` runs the pause after the response is sent (pausing cancels the agent's active runs).
+ * Runs a heartbeat's background work, after Paperclip already got its 202 and counts the run as done.
+ * A failure there would be invisible (and a cost could go uncounted), so it pauses the agent instead:
+ * that shows in Paperclip and stops further runs until Jake looks. Returns the error; never throws.
  */
-export async function reportCostOrPause(
-  postCost: () => Promise<Response>,
-  pauseAgent: () => Promise<Response>,
-  defer: (fn: () => Promise<void>) => void,
-): Promise<string | null> {
-  const res = await postCost()
-  if (res.ok) return null
-  const error = `Paperclip cost-events -> HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`
-  defer(async () => {
+export async function runOrPause(work: () => Promise<void>, pauseAgent: () => Promise<Response>): Promise<string | null> {
+  try {
+    await work()
+    return null
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err)
     const p = await pauseAgent().catch((e: unknown) => e)
-    if (p instanceof Response && p.ok) console.error(`Heartbeat cost not recorded (${error}); agent paused.`)
-    else console.error(`Heartbeat cost not recorded (${error}) AND pausing the agent failed; pause it in Paperclip now.`, p instanceof Response ? `HTTP ${p.status}` : p)
-  })
-  return error
+    if (p instanceof Response && p.ok) console.error(`Heartbeat failed (${error}); agent paused.`)
+    else console.error(`Heartbeat failed (${error}) AND pausing the agent failed; pause it in Paperclip now.`, p instanceof Response ? `HTTP ${p.status}` : p)
+    return error
+  }
 }
 
 /** USD cents, rounded to 6 decimals, from token counts and per-token USD prices. */

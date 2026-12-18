@@ -99,7 +99,7 @@ Create in Paperclip (isolated companies):
 Each brain's instructions live in `brains/<company>/<role>.md` in this repo (versioned in git AND mirrored as Langfuse prompts).
 
 ### Phase 2: Wire the Grid in as a Paperclip neuron
-- [ ] New route `app/api/paperclip/heartbeat/route.ts`: receives Paperclip `http` adapter webhook (agent id, task id, run id), runs `runSubAgent()` / Grid coordinator from `lib/grid.ts`, reports back via `POST {PAPERCLIP_API_URL}/heartbeat-runs/:runId/callback` with `X-Paperclip-Run-Id`. Verify the payload shape against `docs.paperclip.ing/reference/adapters/http` before coding.
+- [ ] New route `app/api/paperclip/heartbeat/route.ts`: receives Paperclip `http` adapter webhook (agent id, task id, run id), runs `runSubAgent()` / Grid coordinator from `lib/grid.ts`, reports back through Paperclip's API with the agent's key (cost event + issue comment). Paperclip's http adapter has no callback or async mode and ends the run within 30s, and Paperclip only accepts an agent's writes from a live run, so the brain is wired through the `process` adapter instead: Paperclip runs `scripts/paperclip-heartbeat.mjs`, which calls the route synchronously (10-minute timeout). Verify the payload shape against `docs.paperclip.ing/reference/adapters/http` before coding.
 - [ ] Wrap every `anthropic.messages.*` call in `lib/grid.ts` and `lib/propiq-agent.ts` with Langfuse tracing (trace = heartbeat run, span = agent, generation = LLM call, span = tool call). Tag with `company`, `agent`, `run_id`.
 - [ ] Bump `MODEL` in `lib/anthropic.ts` to a current model; make it per-agent configurable.
 
