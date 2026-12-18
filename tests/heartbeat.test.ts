@@ -39,13 +39,12 @@ test('auth: exact bearer only, fails closed with no secret', () => {
 })
 
 test('payload: requires runId, agentId, company, role', () => {
-  const ok = { runId: 'r', agentId: 'a', company: 'exovisual', role: 'director', context: { taskId: 't' }, connectionInstructions: null }
+  const ok = { runId: 'r', agentId: 'a', company: 'exovisual', role: 'director' }
   const p = parsePayload(ok)
   assert.equal(typeof p, 'object')
   assert.deepEqual(p, ok)
   assert.equal(parsePayload({ ...ok, company: undefined }), 'Missing company')
   assert.equal(parsePayload(null), 'Body must be a JSON object')
-  assert.deepEqual((parsePayload({ ...ok, context: 'x' }) as { context: object }).context, {})
 })
 
 test('paperclip text cannot close the data tag', () => {

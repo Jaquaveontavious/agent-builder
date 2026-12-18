@@ -2,14 +2,12 @@ import { timingSafeEqual } from 'node:crypto'
 
 // Pure helpers for app/api/paperclip/heartbeat. No '@/' imports so `node --test` can load this file.
 
-/** Body Paperclip's http adapter POSTs: its fields plus our adapter payloadTemplate ({ company, role }). */
+/** Body scripts/paperclip-heartbeat.mjs POSTs. The wake context is looked up from Paperclip, not taken from here. */
 export interface HeartbeatPayload {
   runId: string
   agentId: string
   company: string
   role: string
-  context: { taskId?: string | null; wakeReason?: string | null; commentId?: string | null }
-  connectionInstructions: { text?: string } | null
 }
 
 /** Constant-time check of `Authorization: Bearer <secret>`. Fails closed when the secret isn't configured. */
@@ -26,11 +24,7 @@ export function parsePayload(body: unknown): HeartbeatPayload | string {
   for (const k of ['runId', 'agentId', 'company', 'role'] as const) {
     if (typeof b[k] !== 'string' || !b[k]) return `Missing ${k}`
   }
-  const ctx = (b.context && typeof b.context === 'object' ? b.context : {}) as HeartbeatPayload['context']
-  const ci = b.connectionInstructions && typeof b.connectionInstructions === 'object'
-    ? (b.connectionInstructions as { text?: string })
-    : null
-  return { runId: b.runId as string, agentId: b.agentId as string, company: b.company as string, role: b.role as string, context: ctx, connectionInstructions: ci }
+  return { runId: b.runId as string, agentId: b.agentId as string, company: b.company as string, role: b.role as string }
 }
 
 /** Env var holding the brain's Paperclip agent API key, e.g. PAPERCLIP_AGENT_KEY_EXOVISUAL_DIRECTOR. */

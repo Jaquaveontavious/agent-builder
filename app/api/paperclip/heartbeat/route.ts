@@ -1,10 +1,9 @@
 /**
- * Paperclip http-adapter heartbeat. Paperclip waits only 30s for our response headers and has no
- * async mode or completion callback (checked against paperclipai 2026.1214.0): it marks the run
- * succeeded on any 2xx. So this route claims the run, settles the task's state, answers 202 at
- * once, and runs the brain in the background, reporting the cost and posting the reply through
- * Paperclip's API with the agent's key.
- * Phase 0: one brain per call, no tools (text in, text out).
+ * Paperclip heartbeat, called once per run by scripts/paperclip-heartbeat.mjs, which Paperclip's
+ * process adapter runs on this PC. Synchronous: the run stays live in Paperclip until this returns,
+ * because Paperclip only accepts an agent's writes (reply, task hand-back) from a live run. That's
+ * why it isn't on Paperclip's http adapter, which ends the run within 30s (paperclipai 2026.1214.0).
+ * Phase 0: one brain per call, no tools (text in, text out). Cost goes to Paperclip budgets.
  */
 import { after } from 'next/server'
 import { MODEL } from '@/lib/anthropic'
@@ -24,7 +23,7 @@ import { createServiceClient } from '@/lib/supabase/server'
 import { flushTraces, modelPrice, traceRun } from '@/lib/trace'
 import type { Agent } from '@/lib/types'
 
-export const maxDuration = 300
+export const maxDuration = 600 // matches the process adapter's 10-minute timeout
 
 const PAPERCLIP_API = (process.env.PAPERCLIP_API_URL || 'http://localhost:3100/api').replace(/\/$/, '')
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -40,7 +39,7 @@ export async function POST(req: Request) {
 
   const payload = parsePayload(await req.json().catch(() => null))
   if (typeof payload === 'string') return fail(400, payload)
-  const { runId, agentId, company, role, context } = payload
+  const { runId, agentId, company, role } = payload
 
   let brain
   try {
@@ -53,12 +52,11 @@ export async function POST(req: Request) {
   const keyVar = agentKeyVar(company, role)
   const agentKey = process.env[keyVar]
   if (!agentKey) return fail(500, `${keyVar} is not set`)
-  // `live: false` leaves out the run id: after the ack the run may be over (or cancelled by the hand-back),
-  // and Paperclip refuses writes that name a cancelled run.
-  const pc = (path: string, init?: RequestInit, live = true) =>
+  // Every agent write names the run: Paperclip attributes (and caps) writes per run.
+  const pc = (path: string, init?: RequestInit) =>
     fetch(`${PAPERCLIP_API}${path}`, {
       ...init,
-      headers: { Authorization: `Bearer ${agentKey}`, ...(live ? { 'X-Paperclip-Run-Id': runId } : {}), 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${agentKey}`, 'X-Paperclip-Run-Id': runId, 'Content-Type': 'application/json' },
     })
 
   const meRes = await pc('/agents/me')
@@ -66,7 +64,20 @@ export async function POST(req: Request) {
   const me = (await meRes.json()) as { id: string; companyId: string }
   if (me.id !== agentId) return fail(403, `${keyVar} belongs to a different agent`)
 
-  // Claim the run id before anything else changes: a second delivery of the same run does nothing.
+  // The caller only gives us a run id: the wake context comes from Paperclip, and only for a live run
+  // of this agent, so a stale or forged run id does nothing.
+  const runRes = await pc(`/heartbeat-runs/${encodeURIComponent(runId)}`)
+  if (!runRes.ok) return fail(502, `Paperclip run lookup -> HTTP ${runRes.status}: ${(await runRes.text()).slice(0, 200)}`)
+  const run = (await runRes.json()) as { agentId?: string; status?: string; contextSnapshot?: Record<string, unknown> | null }
+  if (run.agentId !== agentId) return fail(403, 'Run belongs to a different agent')
+  if (run.status !== 'running') return fail(409, `Run is ${run.status}, not running`)
+  const snap = run.contextSnapshot ?? {}
+  const str = (v: unknown) => (typeof v === 'string' && v ? v : null)
+  const context = { taskId: str(snap.taskId), wakeReason: str(snap.wakeReason), commentId: str(snap.commentId) }
+  const notes = str((snap.connectionInstructions as { text?: unknown } | undefined)?.text)
+
+  // Claim the run id before anything else changes: a second delivery of the same run (say, Paperclip
+  // retrying the script) does nothing.
   const db = createServiceClient()
   const claim = claimOutcome((await db.from('paperclip_heartbeat_runs').insert({ run_id: runId, agent_id: agentId, task_id: context.taskId ?? null })).error)
   if (claim === 'duplicate') return Response.json({ ok: true, duplicate: true })
@@ -103,7 +114,7 @@ export async function POST(req: Request) {
     commentId: context.commentId ?? null,
     issue,
     comment,
-    paperclipNotes: payload.connectionInstructions?.text ?? null,
+    paperclipNotes: notes,
   })
 
   const model = brain.model ?? MODEL
@@ -120,58 +131,13 @@ export async function POST(req: Request) {
     model,
   }
 
-  // Settle the task before the ack. Once Paperclip sees a 2xx it counts the run as done, and a task
-  // still in_progress then gets an immediate recovery run. Handing it back to the human who created it
-  // (in_review: brains draft, Jake approves) is a state Paperclip accepts from an agent and won't
-  // re-wake. It also cancels this run in Paperclip, which is expected. A chat needs nothing: Paperclip
-  // doesn't run recovery on chats. No human creator: mark it done.
-  if (context.taskId && !isChat) {
-    const r = await pc(`/issues/${encodeURIComponent(context.taskId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(creatorUserId ? { status: 'in_review', assigneeAgentId: null, assigneeUserId: creatorUserId } : { status: 'done' }),
-    })
-    if (!r.ok) {
-      const error = `Paperclip hand-back -> HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`
-      await settle('failed', error)
-      return fail(502, error) // nothing spent yet
-    }
-  }
-
   // Pausing needs a board actor; an agent key can't. shortcut: unauthenticated localhost calls are the
   // board only in Paperclip's local_trusted mode, so send a board key here before any non-local deploy.
   const pauseAgent = () => fetch(`${PAPERCLIP_API}/agents/${agentId}/pause`, { method: 'POST' })
 
-  // Paperclip writes its own receipt for every run too. The http adapter hands it no usage, so it lands
-  // as unpriced, and with the budget's unpriced-usage policy on "block" that stops the agent. Our cost
-  // event is the run's real spend, so mark the receipt priced at $0, pointing at ours. Board-only, same
-  // local_trusted shortcut as pauseAgent.
-  const priceRunReceipt = async () => {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt) await new Promise((r) => setTimeout(r, 2000))
-      const q = await fetch(`${PAPERCLIP_API}/companies/${me.companyId}/costs/data-quality`)
-      if (!q.ok) throw new Error(`Paperclip data-quality -> HTTP ${q.status}`)
-      const { events } = (await q.json()) as { events: Array<{ id: string; runId: string | null }> }
-      const receipt = events.find((e) => e.runId === runId)
-      if (!receipt) continue
-      const a = await fetch(`${PAPERCLIP_API}/companies/${me.companyId}/accounting/events/${receipt.id}/adjustments`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          idempotencyKey: `iron-operative:price-receipt:${runId}`,
-          expectedCents: '0',
-          correctedCents: '0',
-          reason: `Paperclip run receipt for an http-adapter run carries no usage. The run spend is recorded in cost event iron-operative:heartbeat:${runId}.`,
-          pricing: { source: 'operator', evidence: `priced by iron-operative:heartbeat:${runId}` },
-        }),
-      })
-      if (!a.ok) throw new Error(`Paperclip receipt adjustment -> HTTP ${a.status}: ${(await a.text()).slice(0, 200)}`)
-      return
-    }
-    // Not fatal: if an unpriced receipt shows up later, the budget's block policy stops the agent visibly.
-    console.warn(`No unpriced Paperclip receipt found for run ${runId}; nothing to price.`)
-  }
-
-  after(async () => {
+  // A failure fails the run in Paperclip, which may retry with a new run and spend again, so it also
+  // pauses the agent until Jake looks.
+  try {
     const error = await runOrPause(async () => {
       const result = await traceRun('heartbeat', { company, agent: role, run_id: runId }, { wakeReason: context.wakeReason, taskId: context.taskId }, () =>
         runSubAgent(agent, task, undefined, () => {}),
@@ -194,21 +160,32 @@ export async function POST(req: Request) {
           costCents: cents,
           occurredAt: new Date().toISOString(),
         }),
-      }, false)
+      })
       if (!cost.ok) throw new Error(`Paperclip cost-events -> HTTP ${cost.status}: ${(await cost.text()).slice(0, 200)}`)
 
-      // The reply. On a chat this comment is the chat reply. Our own comment doesn't wake us again.
+      // The reply. On a chat it's a plain comment, which is the chat reply. A task is handed back to the
+      // human who created it as in_review in the same write (brains draft, Jake approves). Left in_progress,
+      // Paperclip would re-wake the agent; an agent's in_review needs a real reviewer, and the creator is one.
+      // The hand-back ends this run in Paperclip ("cancelled before issue reassignment"), so it goes last.
+      // No human creator: mark it done. Our own comment doesn't wake us again.
       if (context.taskId) {
-        const r = await pc(`/issues/${encodeURIComponent(context.taskId)}/comments`, {
-          method: 'POST', body: JSON.stringify({ body: result.output.trim() || '(no output)' }),
-        }, false)
-        if (!r.ok) throw new Error(`Paperclip comment -> HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`)
+        const body = result.output.trim() || '(no output)'
+        const r = isChat
+          ? await pc(`/issues/${encodeURIComponent(context.taskId)}/comments`, { method: 'POST', body: JSON.stringify({ body }) })
+          : await pc(`/issues/${encodeURIComponent(context.taskId)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                ...(creatorUserId ? { status: 'in_review', assigneeAgentId: null, assigneeUserId: creatorUserId } : { status: 'done' }),
+                comment: body,
+              }),
+            })
+        if (!r.ok) throw new Error(`Paperclip reply -> HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`)
       }
-      await priceRunReceipt()
     }, pauseAgent)
     await settle(error ? 'failed' : 'done', error)
-    await flushTraces()
-  })
-
-  return Response.json({ ok: true, accepted: true }, { status: 202 })
+    return error ? fail(500, error) : Response.json({ ok: true })
+  } finally {
+    // After the response: a flush while Langfuse ingests can be slow, and nothing here needs it.
+    after(flushTraces)
+  }
 }
